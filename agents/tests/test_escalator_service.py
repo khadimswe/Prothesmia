@@ -205,6 +205,102 @@ def test_every_assertion_carries_a_source():
         assert len(source) > 1
 
 
+# The locator every kind of source must produce, and produce non-empty. A
+# source that names its kind and then points at `None` is worse than no
+# source at all: it reads as provenance in the stored record and resolves
+# to nothing when a regulator follows it (CLAUDE.md Rule 1).
+_REQUIRED_LOCATORS = {
+    "claim_field": ("document", "field"),
+    "statute": ("module", "rule_id", "citation"),
+    "computation": ("function", "derived_from"),
+    "artifact": ("document", "artifact_id", "capture_date"),
+    "finding": ("document", "finding_id"),
+    "absence": ("collection", "query"),
+}
+
+
+def _check_sources_resolve(assertions):
+    assert assertions
+    for assertion in assertions:
+        assert assertion["statement"].strip()
+        source = assertion["source"]
+        kind = source["kind"]
+        assert kind in _REQUIRED_LOCATORS, f"unknown source kind {kind!r}"
+
+        for key in _REQUIRED_LOCATORS[kind]:
+            assert key in source, f"{kind} source is missing {key!r}"
+            value = source[key]
+            assert value is not None, f"{kind} source has {key}=None"
+            if isinstance(value, str):
+                assert value.strip(), f"{kind} source has an empty {key}"
+            if isinstance(value, (list, tuple)):
+                assert value, f"{kind} source has an empty {key}"
+                assert all(
+                    isinstance(item, str) and item.strip() for item in value
+                ), f"{kind} source has a blank entry in {key}"
+
+        # A document locator is a Firestore path, not a bare ID: it has to
+        # be followable back to the collection it was read from.
+        document = source.get("document")
+        if document is not None:
+            collection, _, doc_id = document.partition("/")
+            assert collection and doc_id, f"unfollowable document {document!r}"
+
+        # Imagery is the one kind whose statement asserts something a
+        # reader will want to look at, so it must carry a retrievable
+        # pointer, not only a document path.
+        if kind == "artifact":
+            assert (source.get("source_url") or "").strip() or (
+                source.get("gcs_uri") or ""
+            ).strip(), "artifact source carries neither source_url nor gcs_uri"
+
+
+def test_stored_assertions_all_carry_a_non_empty_source():
+    """Every assertion persisted on the escalation resolves to a source.
+
+    Run twice over the same claim shape — once with imagery and a finding,
+    once with neither — because the `absence` assertion only appears on the
+    second, and it is a source like any other.
+    """
+    db = FakeFirestoreClient()
+    genai_client = FakeGenAIClient(response_text=_clean_draft())
+    artifact_ids = _seed_artifacts(db, "clm-001")
+    _seed_claim(db, "clm-001")
+    _seed_breach(db, "clm-001")
+    _seed_finding(
+        db,
+        "clm-001",
+        artifact_ids=artifact_ids,
+        observations=[
+            {
+                "feature": "roof covering",
+                "description": "displaced over the southeast elevation",
+                "confidence": 0.82,
+            }
+        ],
+    )
+
+    run_escalation(db, genai_client, "clm-001")
+    sourced = _escalation(db, "clm-001")["assertions"]
+    _check_sources_resolve(sourced)
+    assert {a["source"]["kind"] for a in sourced} >= {
+        "claim_field",
+        "statute",
+        "computation",
+        "artifact",
+        "finding",
+    }
+
+    bare_db = FakeFirestoreClient()
+    _seed_claim(bare_db, "clm-002")
+    _seed_breach(bare_db, "clm-002")
+
+    run_escalation(bare_db, FakeGenAIClient(response_text=_clean_draft()), "clm-002")
+    bare = _escalation(bare_db, "clm-002")["assertions"]
+    _check_sources_resolve(bare)
+    assert "absence" in {a["source"]["kind"] for a in bare}
+
+
 def test_assertions_cite_the_statute_rule_id_trigger_date_and_days_past():
     db = FakeFirestoreClient()
     genai_client = FakeGenAIClient(response_text=_clean_draft())
