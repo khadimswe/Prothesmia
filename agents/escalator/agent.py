@@ -4,7 +4,8 @@
 the same runtime the other agents in this fleet use. Its `_run_async_impl`
 delegates every decision to `escalator.service.run_escalation`. That module
 is the only place in this agent that calls a model, and it does so only to
-format facts already computed from Firestore into prose (CLAUDE.md Rule 2).
+format an already-assembled list of sourced assertions into prose
+(CLAUDE.md Rule 2).
 """
 
 from __future__ import annotations
@@ -61,6 +62,7 @@ class EscalatorAgent(BaseAgent):
                             {
                                 "claim_id": outcome.claim_id,
                                 "drafted": outcome.drafted,
+                                "assertion_count": outcome.assertion_count,
                             }
                         )
                     )

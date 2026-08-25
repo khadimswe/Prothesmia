@@ -3,7 +3,7 @@
 Exposes:
   GET  /healthz          liveness check
   POST /tasks/clock-tick Pub/Sub push target for the `clock.tick` topic
-  POST /tasks/breach     Pub/Sub push target for the `clock.breach` topic
+  POST /tasks/escalate   Pub/Sub push target for the `clock.breach` topic
   POST /tasks/assess     Pub/Sub push target for the `claim.opened` topic
 
 The push subscriptions must be created with an OIDC token bound to a service
@@ -115,13 +115,13 @@ async def clock_tick(request: Request) -> Response:
     return Response(status_code=204)
 
 
-@app.post("/tasks/breach")
-async def clock_breach(request: Request) -> Response:
+@app.post("/tasks/escalate")
+async def escalate(request: Request) -> Response:
     body = await request.body()
     try:
         claim_id = _claim_id_from_pubsub_envelope(json.loads(body))
     except (ValueError, json.JSONDecodeError):
-        logger.exception("clock_breach.bad_envelope")
+        logger.exception("escalate.bad_envelope")
         # A malformed envelope will never parse on redelivery either; ack
         # it so Pub/Sub does not retry a message we can never read.
         return Response(status_code=204)
@@ -141,11 +141,11 @@ async def clock_breach(request: Request) -> Response:
             ),
         ):
             logger.info(
-                "clock_breach.event",
+                "escalate.event",
                 extra={"claim_id": claim_id, "author": event.author},
             )
     except Exception:
-        logger.exception("clock_breach.failed", extra={"claim_id": claim_id})
+        logger.exception("escalate.failed", extra={"claim_id": claim_id})
         # Non-2xx so Pub/Sub retries; run_escalation's create-if-absent
         # guard on `escalations` makes a retry safe.
         return Response(status_code=500)

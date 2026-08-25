@@ -45,7 +45,7 @@ import math
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Literal
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import rasterio
 import rasterio.shutil
@@ -64,9 +64,28 @@ MAXAR_MILTON_ROOT_COLLECTION_URL = (
 # CLAUDE.md §6 anchor: Hurricane Milton incident period starts 2024-10-05.
 MILTON_INCIDENT_START = date(2024, 10, 5)
 
-# Bounds the STAC walk. This is a public, finite catalog (16 child
-# acquisition collections for Milton) — not an open-ended crawl.
-_MAX_DOCUMENTS = 200
+# Bounds the STAC walk in two independent ways. A single shared document
+# budget doesn't work: each acquisition collection carries hundreds of
+# per-tile item links, so a depth-first walk exhausts one shared budget
+# inside the *first* collection and never reaches a later collection
+# holding the bbox's real post-event tile — verified live for
+# `CLM_001_IMAGERY_BBOX`, whose post-event item (`assessor.fixtures`) was
+# unreachable this way even though it exists.
+#
+# The ARD grid is fixed, so the tile covering a bbox carries the same
+# quadkey — `.../ard/{zoom}/{quadkey}/{date}/{id}.json` — in every
+# acquisition. So the walk probes items in the first intersecting
+# collection(s) until one passes the bbox test, records its quadkey, then
+# in every other collection follows only item links carrying that quadkey
+# (and fetches no items at all from a collection whose item links carry
+# none).
+#
+# _BOOTSTRAP_PROBE_CAP bounds item fetches before a quadkey is known.
+# _CHILD_COLLECTION_CAP bounds collection documents walked — this is a
+# public, finite catalog (16 acquisition collections for Milton), not an
+# open-ended crawl.
+_BOOTSTRAP_PROBE_CAP = 200
+_CHILD_COLLECTION_CAP = 50
 
 ImageryLabel = Literal["pre_event", "post_event"]
 BBox = tuple[float, float, float, float]
@@ -322,8 +341,13 @@ class NOAAImageryClient:
         pre_candidates: list[tuple[date, str]] = []
         post_candidates: list[tuple[date, str]] = []
 
-        for item_datetime, href in self._walk_items(
-            self._root_collection_url, bbox, visited=set(), budget=[_MAX_DOCUMENTS]
+        for item_datetime, href in self._walk_collections(
+            self._root_collection_url,
+            bbox,
+            visited=set(),
+            collection_budget=[_CHILD_COLLECTION_CAP],
+            probe_budget=[_BOOTSTRAP_PROBE_CAP],
+            quadkey_box=[None],
         ):
             captured = item_datetime.date()
             if captured < self._incident_start:
@@ -349,44 +373,135 @@ class NOAAImageryClient:
         )
         return pre_chip, post_chip
 
-    def _walk_items(self, url: str, bbox: BBox, visited: set[str], budget: list[int]):
-        if url in visited or budget[0] <= 0:
+    def _walk_collections(
+        self,
+        url: str,
+        bbox: BBox,
+        visited: set[str],
+        collection_budget: list[int],
+        probe_budget: list[int],
+        quadkey_box: list[str | None],
+    ):
+        """Depth-first walk of collection documents, yielding item candidates.
+
+        Item links are never followed blind: until `quadkey_box[0]` is
+        known, items are fetched (against `probe_budget`) to *find* the
+        quadkey; once known, item links are pruned by quadkey parsed
+        straight out of the href, with no fetch at all for a non-matching
+        tile.
+        """
+        if url in visited or collection_budget[0] <= 0:
             return
         visited.add(url)
-        budget[0] -= 1
 
-        response = self._session.get(url, timeout=30)
-        response.raise_for_status()
-        doc = response.json()
-
-        if doc.get("type") == "Feature":
-            yield from self._item_as_candidate(doc, bbox)
-            return
+        doc = self._get_json(url)
 
         extent_bbox = doc.get("extent", {}).get("spatial", {}).get("bbox")
         if extent_bbox and not any(_bbox_intersects(tuple(b), bbox) for b in extent_bbox):
             return
 
-        for link in doc.get("links", []):
-            if link.get("rel") not in ("child", "item"):
-                continue
-            child_url = self._resolve_href(url, link.get("href", ""))
-            if child_url:
-                yield from self._walk_items(child_url, bbox, visited, budget)
+        collection_budget[0] -= 1
 
-    def _item_as_candidate(self, item: dict, bbox: BBox):
+        child_urls: list[str] = []
+        item_urls: list[str] = []
+        for link in doc.get("links", []):
+            resolved = self._resolve_href(url, link.get("href", ""))
+            if not resolved:
+                continue
+            if link.get("rel") == "child":
+                child_urls.append(resolved)
+            elif link.get("rel") == "item":
+                item_urls.append(resolved)
+
+        if quadkey_box[0] is None:
+            for item_url in item_urls:
+                if probe_budget[0] <= 0:
+                    break
+                if item_url in visited:
+                    continue
+                visited.add(item_url)
+                probe_budget[0] -= 1
+                candidate = self._fetch_item(item_url, bbox)
+                if candidate is None:
+                    continue
+                item_datetime, href = candidate
+                quadkey_box[0] = self._quadkey_from_href(href)
+                yield item_datetime, href
+                break  # Bootstrap done — the quadkey is now known.
+
+        known_quadkey = quadkey_box[0]
+        if known_quadkey is not None:
+            for item_url in item_urls:
+                if item_url in visited:
+                    continue
+                if self._quadkey_from_href(item_url) != known_quadkey:
+                    continue
+                visited.add(item_url)
+                candidate = self._fetch_item(item_url, bbox)
+                if candidate is not None:
+                    yield candidate
+
+        for child_url in child_urls:
+            yield from self._walk_collections(
+                child_url, bbox, visited, collection_budget, probe_budget, quadkey_box
+            )
+
+    def _fetch_item(self, url: str, bbox: BBox) -> tuple[datetime, str] | None:
+        doc = self._get_json(url)
+        if doc.get("type") != "Feature":
+            logger.error("assessor.imagery.unexpected_item_document", extra={"url": url})
+            return None
+        candidate = self._item_as_candidate(doc, bbox)
+        if candidate is None:
+            return None
+        item_datetime, asset_href = candidate
+        # Verified live (`104001009C4AC400.json`): asset hrefs are relative
+        # to the item document's own URL (e.g. `./..-visual.tif`), not the
+        # collection's — resolve against `url`, the item's own address.
+        resolved_href = self._resolve_href(url, asset_href)
+        if resolved_href is None:
+            return None
+        return item_datetime, resolved_href
+
+    def _get_json(self, url: str) -> dict:
+        response = self._session.get(url, timeout=30)
+        response.raise_for_status()
+        return response.json()
+
+    @staticmethod
+    def _item_as_candidate(item: dict, bbox: BBox) -> tuple[datetime, str] | None:
         item_bbox = item.get("bbox")
         if item_bbox and not _bbox_intersects(tuple(item_bbox), bbox):
-            return
+            return None
         props = item.get("properties", {})
         dt_raw = props.get("datetime")
         if not dt_raw:
             logger.error("assessor.imagery.item_missing_datetime")
-            return
+            return None
         item_datetime = datetime.fromisoformat(dt_raw.replace("Z", "+00:00"))
-        asset_href = self._pick_asset_href(item.get("assets", {}))
-        if asset_href:
-            yield item_datetime, asset_href
+        asset_href = NOAAImageryClient._pick_asset_href(item.get("assets", {}))
+        if not asset_href:
+            return None
+        return item_datetime, asset_href
+
+    @staticmethod
+    def _quadkey_from_href(href: str) -> str | None:
+        """Pull the ARD quadkey out of an item href.
+
+        Item hrefs are shaped `.../ard/{zoom}/{quadkey}/{date}/{id}.json`.
+        The ARD grid is fixed, so the tile covering a given bbox has the
+        same quadkey in every acquisition — this is what lets later
+        collections be pruned without fetching their items.
+        """
+        parts = urlparse(href).path.strip("/").split("/")
+        try:
+            ard_index = parts.index("ard")
+        except ValueError:
+            return None
+        quadkey_index = ard_index + 2
+        if quadkey_index >= len(parts):
+            return None
+        return parts[quadkey_index]
 
     @staticmethod
     def _pick_asset_href(assets: dict) -> str | None:

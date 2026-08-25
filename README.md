@@ -222,7 +222,7 @@ cd ..
 GCP_PROJECT_ID=$PROJECT_ID python3 scripts/seed.py
 ```
 
-### 7. Wire the Clock
+### 7. Wire the Clock and the Escalator
 
 ```bash
 gcloud iam service-accounts create pubsub-invoker --display-name="Pub/Sub Invoker"
@@ -231,7 +231,14 @@ gcloud projects add-iam-policy-binding $PROJECT_ID --member="serviceAccount:serv
 gcloud pubsub topics add-iam-policy-binding clock.tick.dlq --member="serviceAccount:service-$PROJECT_NUMBER@gcp-sa-pubsub.iam.gserviceaccount.com" --role="roles/pubsub.publisher"
 gcloud pubsub subscriptions create clock-tick-sub --topic=clock.tick --push-endpoint=$AGENTS_URL/tasks/clock-tick --push-auth-service-account=pubsub-invoker@$PROJECT_ID.iam.gserviceaccount.com --dead-letter-topic=clock.tick.dlq --max-delivery-attempts=5 --ack-deadline=300
 gcloud scheduler jobs create pubsub prothesmia-daily --schedule="0 9 * * *" --topic=clock.tick --message-body="tick" --location=$REGION --time-zone="Etc/UTC"
+gcloud pubsub subscriptions create clock-breach-sub --topic=clock.breach --push-endpoint=$AGENTS_URL/tasks/escalate --push-auth-service-account=pubsub-invoker@$PROJECT_ID.iam.gserviceaccount.com --ack-deadline=300
 ```
+
+> `clock-breach-sub` has no dead-letter topic. `clock.tick.dlq` is the tick
+> subscription's, and inventing a second DLQ topic here would put a name in the
+> README that does not exist in the project. A breach that fails to draft retries
+> until the Escalator's guards stop rejecting it, and stays visible as an unacked
+> message.
 
 > The `serviceAccountTokenCreator` grant takes a few minutes to propagate. The first
 > tick after creating it may silently not deliver. Wait and re-fire.
@@ -262,10 +269,18 @@ pip3 install -r requirements-dev.txt
 pytest
 ```
 
-30 tests. Golden cases for every statute rule, including the superseded 2021 90-day
+64 tests. Golden cases for every statute rule, including the superseded 2021 90-day
 version and a tolled case that proves a tolled claim is **not** reported as breached
-when the untolled deadline would have passed. The Escalator tests assert the drafted
-complaint always contains the exact statute citation and never a dollar figure.
+when the untolled deadline would have passed.
+
+The Escalator tests cover both halves of a drafted complaint. On the sourced record:
+every assertion carries the source it came from, findings are cited with their
+`artifact_ids` and the capture dates of the imagery behind them, tolling is stated
+even when it is zero, and a breach whose deadline does not reproduce from the claim's
+own notice date and tolling aborts rather than drafts. On the prose Gemini writes from
+that record: a draft is rejected if it omits the statute citation, names a dollar
+figure, cites a statute section the claim does not carry, or contains a calendar date
+that appears in no assertion.
 
 ---
 
