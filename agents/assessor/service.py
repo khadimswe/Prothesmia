@@ -190,7 +190,7 @@ def _source_reference(chip: ImageryChip) -> dict:
 def _build_prompt(
     *,
     county: str,
-    parcel_id: str,
+    parcel_id: str | None,
     fema_declaration: str,
     pre_capture_date: date,
     post_capture_date: date,
@@ -321,7 +321,6 @@ def run_assessment(
         name
         for name, value in (
             ("county", county),
-            ("parcel_id", parcel_id),
             ("fema_declaration", fema_declaration),
             ("imagery_bbox", imagery_bbox),
         )
@@ -420,6 +419,7 @@ def run_assessment(
 
     finding_payload = {
         "claim_id": claim_id,
+        "parcel_id": parcel_id,
         "artifact_ids": artifact_ids,
         "model": GEMINI_MODEL,
         "observations": observations,

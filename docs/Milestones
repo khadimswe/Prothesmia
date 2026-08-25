@@ -81,15 +81,19 @@ Ugly HTML is fine. If this doesn't work the visual demo dies — find out early.
 
 **Exit:** submit an address, get a complete packet with nothing hardcoded.
 
-## M3 — Escalator (Aug 21–25) — `not started`
+## M3 — Escalator (Aug 21–25) — `in progress`
 
 The 40% criterion lives here.
 
-- [ ] `Escalator` subscribes to `clock.breach`
-- [ ] Drafts the DFS complaint: statute section, trigger date, days elapsed past deadline, imagery and parcel citations
-- [ ] Idempotent on `claim_id` — a redelivered breach never drafts twice
-- [ ] `TODO(verify)` whether FL DFS accepts machine filing. If web-form only, the copy says *drafts and puts one click from filing*. Honest either way.
+- [x] `Escalator` subscribes to `clock.breach` — push subscription `clock-breach-sub` → `POST /tasks/escalate`
+- [x] Drafts the DFS complaint: statute section, trigger date, days elapsed past deadline, imagery and parcel citations
+- [x] Idempotent on `claim_id` — a redelivered breach never drafts twice
+- [x] `TODO(verify)` whether FL DFS accepts machine filing. If web-form only, the copy says *drafts and puts one click from filing*. Honest either way.
 - [ ] Notification to the survivor on breach
+
+Built but **not deployed**: the subscription above is documented in the README and has
+not been created against the live project. Parcel citation is limited to the finding's
+`parcel_id` — there is no parcel-record lookup until Intake (M2) exists.
 
 **Exit:** `clm-002` breaches on Aug 20 and a complaint exists by Aug 21, with nobody present.
 

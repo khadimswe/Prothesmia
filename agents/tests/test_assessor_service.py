@@ -382,6 +382,26 @@ def test_redelivered_claim_opened_assesses_and_calls_gemini_exactly_once():
     assert len(db.collections["findings"]) == 1
 
 
+def test_claim_with_no_parcel_id_still_assesses():
+    """parcel_id is not yet resolved by Intake for every claim. The gap must
+    surface on the finding (CLAUDE.md Rule 1: TODO(verify), never a
+    fabricated parcel), not block the assessment outright."""
+    db = FakeFirestoreClient()
+    storage = FakeStorageClient()
+    imagery = FakeImageryClient(
+        pre_chip=_chip("pre_event", date(2024, 9, 20)),
+        post_chip=_chip("post_event", date(2024, 10, 12)),
+    )
+    genai_client = FakeGenAIClient(response_text=_clean_response([]))
+    _seed_claim(db, "clm-115", parcel_id=None)
+
+    outcome = run_assessment(db, storage, imagery, genai_client, "clm-115", BUCKET)
+
+    assert outcome.assessed is True
+    finding = db.collections["findings"]["clm-115:finding"]
+    assert finding["parcel_id"] is None
+
+
 def test_claim_missing_imagery_bbox_raises_without_fetching_imagery():
     db = FakeFirestoreClient()
     storage = FakeStorageClient()
